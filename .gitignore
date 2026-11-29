@@ -2,6 +2,7 @@
 /out/
 /disassembly/
 /profiles/
+/build/
 
 *.zip
 /executable/fr-icon.o

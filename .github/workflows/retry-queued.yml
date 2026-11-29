@@ -1,0 +1,53 @@
+name: Retry Queued Jobs
+
+# macOS runners often fail to be acquired within the 15 minute platform queue
+# timeout. Such jobs end cancelled, with no runner and no steps run. Re-run them.
+on:
+  workflow_run:
+    workflows: ["Build FR"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Run ID to retry
+        required: true
+
+permissions:
+  actions: write
+
+env:
+  MAX_ATTEMPTS: 24
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'success'
+    steps:
+      - name: Re-run failed jobs if no runner was acquired
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          if [ -n "${ATTEMPT:-}" ] && [ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]; then
+            echo "::warning::attempt $ATTEMPT of $MAX_ATTEMPTS, not retrying run $RUN_ID"
+            exit 0
+          fi
+          JOBS=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs" --paginate --jq '
+            .jobs[] | [.name, .conclusion, (.steps | length), (.runner_name // "-")] | @tsv')
+          # A job that ran steps failed for real: retrying it will not help.
+          RAN=$(awk -F'\t' '($2 == "failure" || $2 == "cancelled") && $3 > 0 { printf "%s, ", $1 }' <<<"$JOBS")
+          if [ -n "$RAN" ]; then
+            echo "real failure in ${RAN%, }, not retrying"
+            exit 0
+          fi
+          STUCK=$(awk -F'\t' '($2 == "failure" || $2 == "cancelled") && $3 == 0 &&
+            ($4 == "" || $4 == "-") { printf "%s, ", $1 }' <<<"$JOBS")
+          if [ -z "$STUCK" ]; then
+            echo "no job failed to acquire a runner in run $RUN_ID"
+            exit 0
+          fi
+          echo "re-running failed jobs of run $RUN_ID: ${STUCK%, }"
+          gh run rerun "$RUN_ID" --repo "$GH_REPO" --failed
